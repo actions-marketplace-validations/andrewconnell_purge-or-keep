@@ -17,10 +17,9 @@ The template comes from the companion project, [Zonekeeper](https://github.com/a
 | `site/src/components/` | One React component per section. No product text lives here. |
 | `site/src/generate/` | The head tags (the analytics tags among them), JSON-LD, `index.md`, `robots.txt` and `sitemap.xml` generators. |
 | `site/src/lib/` | Browser code: the theme, copying, and the analytics event dispatcher (`analytics.ts`). |
-| `site/tools/` | Node tooling: `prerender.mts`, `serve.mts`, `social-image.mts`, `test-visual.mts`, `build-analytics-test.mts`, and `monitor.mts`, the live-site monitor. |
+| `site/tools/` | Node tooling: `prerender.mts`, `serve.mts`, `social-image.mts`, `test-visual.mts`, and `build-analytics-test.mts`. |
 | `site/test/` | Vitest tests. `facts.test.ts` checks the site's claims against this repository. |
 | `site/e2e/` | Playwright specs and the visual baselines. |
-| `site/scripts/` | The agent-readiness and agent-docs scans, run by hand. |
 
 ## How the build works
 
@@ -88,18 +87,69 @@ To refresh the baselines after an intended visual change:
 1. Look at the changed PNGs before you commit them.
 1. Run `npm run test:visual` to confirm both platforms pass.
 
+## How the site is served
+
+```text
+browser or agent -> Cloudflare -> shared Worker -> GitHub Pages
+```
+
+GitHub Pages holds the files, but it sends fixed response headers and ignores `Accept`. One Cloudflare Worker in front of all the `andrewconnell.com` project sites adds what is missing ([ADR 0010](adrs/0010-response-headers-come-from-a-shared-worker.md)). It is not in this repo, and a deploy of the site needs no Cloudflare token.
+
+| Header | On | Value |
+| --- | --- | --- |
+| `Strict-Transport-Security`, `X-Content-Type-Options` | everything | one year; `nosniff`. Cloudflare sends these two for the whole domain. |
+| `Content-Security-Policy-Report-Only` | pages | one policy for all the project sites, with a new nonce for each response. It becomes `Content-Security-Policy` once its reports are clean. |
+| `X-Frame-Options` | pages | `DENY` |
+| `Referrer-Policy` | pages and their markdown | `strict-origin-when-cross-origin` |
+| `Link` | pages | the page's `index.md` and `/llms.txt` |
+| `Vary` | pages and their markdown | `Accept` |
+| `Cache-Control` | everything | `private, no-cache` for HTML, `max-age=600` for other files |
+
+A client that prefers `text/markdown` gets the page's `index.md` at the page's own address. A page without one gets HTML.
+
+### What a change to the site must take into account
+
+- **Response headers** belong in the shared Worker. Do not add a `_headers` file or a `<meta>` policy: GitHub Pages ignores the first, and the second adds a policy on top of the Worker's.
+- **A new third-party host**, for a script, a style, an image, a font, a frame or a call, needs a change to the shared policy first. Once the policy is enforced, the browser blocks a host that it does not list.
+- **An inline script** needs nothing. The Worker puts the nonce on every `<script>` in the page.
+- **Each page needs an `index.md` beside it.** The build writes it.
+- **The custom domain** stays set in this repository's Pages settings. The Worker reads the site from GitHub Pages under that name.
+- **A local preview** sends none of these headers.
+
+### When the site breaks
+
+| Problem | What to do |
+| --- | --- |
+| A page has the wrong content | It is the site. Fix it here and deploy. |
+| The console shows a blocked resource | It is the policy. Have the host added to it, or the policy set back to report-only. |
+| A header or the markdown is wrong, or several project sites fail at once | It is the Worker. Have its last change reverted. |
+
+To take the site off Cloudflare, the owner of the domain sets its DNS record back to DNS only. Visitors then reach GitHub Pages directly, without the headers.
+
+> [!WARNING]
+> Check GitHub's own certificate for the site first. Browsers that have visited refuse the site for a year without a valid one, and GitHub may not renew it while the record goes through Cloudflare. When it is no longer valid, leave the record as it is and have the Worker fixed or taken out of the path instead.
+
+This shows the dates of GitHub's certificate. The name is the one that GitHub Pages answers for:
+
+```bash
+echo | openssl s_client -connect andrewconnell.github.io:443 \
+  -servername purge-or-keep.andrewconnell.com 2>/dev/null |
+  openssl x509 -noout -subject -enddate
+```
+
 ## CI, deploy and scans
 
-The site is built to `site/dist/` and served from GitHub Pages at `https://purge-or-keep.andrewconnell.com/`. None of its workflows is a required check, and none of them cuts a release: `release-please-config.json` excludes `site`.
+The site is built to `site/dist/` and published to GitHub Pages. Visitors reach it at `https://purge-or-keep.andrewconnell.com/` through Cloudflare ([How the site is served](#how-the-site-is-served)). None of its workflows is a required check, and none of them cuts a release: `release-please-config.json` excludes `site`.
 
 ### Workflows
 
 | Workflow | Runs on | Jobs |
 | --- | --- | --- |
 | `test-site.yml` | PRs and pushes to `main` that touch `site/`, the root `package.json` (a release changes the version the page shows), `README.md`, `action.yml` or the workflow, and by hand | `unit`: `npm ci`, `typecheck`, `test` and `build` in `site/`. `visual`: builds, runs `build:analytics-test`, then `npm run test:visual:linux -- --no-build` in the official Playwright container. |
-| `site-pages.yml` | pushes to `main` that touch `site/`, the root `package.json` or the workflow, and by hand | `build`: the same unit gate, then builds with `SITE_ANALYTICS=on` and the analytics ids, and uploads `site/dist` as the Pages artifact. `deploy`: publishes it to the `github-pages` environment. `agent-checks`: calls `site-agent-checks.yml` against the live site. |
-| `site-agent-checks.yml` | Mondays 14:00 UTC, by hand (input `url`), and from `site-pages.yml` after each deploy | `readiness`: the IsItAgentReady scan. `afdocs`: the afdocs scan. Each writes its markdown report to the job summary and uploads its raw JSON as an artifact. |
-| `site-monitor.yml` | daily 13:17 UTC, and by hand | `check`: runs `site/tools/monitor.mts --issue` against the live site ([Site monitor](#site-monitor)). |
+| `site-pages.yml` | pushes to `main` that touch `site/`, the root `package.json` or the workflow, and by hand | `build`: the same unit gate, then builds with `SITE_ANALYTICS=on` and the analytics ids, and uploads `site/dist` as the Pages artifact. `deploy`: publishes it to the `github-pages` environment. `scan`: after a push, calls `site-scan-rollcall.yml` against the live site. |
+| `site-scan-monthly.yml` | the 1st of each month, 14:17 UTC, and by hand | `scanners` and `rollcall`: call the two workflows below at the same time. |
+| `site-scan-scanners.yml` | by hand (input `url`), and from `site-scan-monthly.yml` | `scan`: runs [Agentic Rollcall](https://github.com/andrewconnell/agentic-rollcall) against the site with three scanners that others make ([Agent scans](#agent-scans)). |
+| `site-scan-rollcall.yml` | by hand (inputs `url` and `profile`), from `site-scan-monthly.yml`, and from `site-pages.yml` after a push deploys the site | `scan`: the same with Rollcall's own scanner. |
 
 `test-site.yml` is path-filtered, so it is not a required check: a required check that never reports leaves every PR that does not touch `site/` pending. `site-pages.yml` runs the unit gate again before it deploys. The facts test compares the page with the README and `action.yml`, so a change to either can fail it.
 
@@ -110,7 +160,7 @@ The site is built to `site/dist/` and served from GitHub Pages at `https://purge
 - The `pages` concurrency group runs one deployment at a time and never cancels one in progress.
 - The custom domain is a repository Pages setting, so `site/dist` carries no `CNAME` file. The one-time Pages setup is in [`build-code-release.md`](build-code-release.md#repository-settings-one-time-bootstrap).
 
-The post-deploy scan is a job in `site-pages.yml` that calls the reusable `site-agent-checks.yml`, not a `workflow_run` trigger. zizmor's `dangerous-triggers` audit reports every `workflow_run` workflow, and the reusable call scans only after a deployment the same run made, with read-only permissions.
+The post-deploy scan is a job in `site-pages.yml` that calls the reusable `site-scan-rollcall.yml`, not a `workflow_run` trigger. zizmor's `dangerous-triggers` audit reports every `workflow_run` workflow, and the reusable call scans only after a deployment the same run made, with read-only permissions.
 
 ### Visual baselines
 
@@ -126,40 +176,19 @@ The run uses `--update-snapshots=all`, which also rewrites baselines carrying su
 
 ### Agent scans
 
-The scans run from `site/scripts/` and need no install: curl and jq are on the runner, and `npx` fetches afdocs.
+[Agentic Rollcall](https://github.com/andrewconnell/agentic-rollcall) reports how well AI agents can read the site. Two workflows run it, and each writes a scorecard to the job summary:
 
-| Script | Scanner | Output |
-| --- | --- | --- |
-| `verify-agent-readiness.sh [URL]` | [IsItAgentReady](https://isitagentready.com/) | level, every check by category, and what the next level requires (`agent-readiness/report.jq`) |
-| `verify-agent-friendly-docs.sh [URL] [afdocs flags]` | [afdocs](https://afdocs.dev/), pinned to 0.21.0 | grade, every check linked to the spec, section scores, failing pages and fixes (`agent-docs/report.jq`) |
+| Workflow | Scanners | Sends the URL to | Artifacts |
+| --- | --- | --- | --- |
+| `site-scan-scanners.yml` | [isitagentready.com](https://isitagentready.com/), [isagentready.com](https://isagentready.com/) and [afdocs](https://afdocs.dev/) | the two hosted scanners | `agentic-rollcall-three-scanners`, `report-three-scanners.html` |
+| `site-scan-rollcall.yml` | Rollcall's own scanner, with the `content` profile unless `profile` names others | no scanning service | `agentic-rollcall-own-scanner`, `report-own-scanner.html` |
 
-Both default to the live site. `JSON_OUT=<file>` keeps the readiness JSON, and `OUT_DIR=<dir>` keeps the afdocs JSON, the page list and the uncapped failing-pages list. The afdocs page list is every URL in the target's `sitemap.xml`, tagged by section (`agent-docs/build-pages.mts`), cut to an evenly spaced 50 when the sitemap is longer. Pass `--sampling` or `--urls` to let afdocs choose pages instead.
+- **Findings never fail a run or a deploy.** To leave out a rule that cannot apply to this site, add an [accept file](https://github.com/andrewconnell/agentic-rollcall#accept-a-failure-you-chose) and give it to both workflows as `accept-file`.
+- **afdocs reads every page in the sitemap.** The workflow lists the pages just before the scan, and the job fails when it cannot. Otherwise afdocs would pick a random sample, which could pass for a full audit. A run by hand for another URL uses the sample.
+- **A site that does not answer is not scanned.** The run shows a warning instead.
+- **The action is pinned** to a commit of a release, and Dependabot updates it.
 
-```bash
-npm --prefix site run verify:agent-readiness
-npm --prefix site run verify:agent-docs -- https://purge-or-keep.andrewconnell.com/ --sampling none
-```
-
-A failing check is a finding in the report, not a failed run. A scan fails only when its scanner returns no usable JSON.
-
-The report and page-list tests are `site/scripts/**/*.test.mts` on `node --test`. The root `npm run test:scripts` runs them, and `npm run typecheck:scripts` type-checks them, so `test-scripts.yml` covers them on every PR. Upgrading afdocs is a deliberate change: `agent-docs/report.jq` reads its JSON shape.
-
-### Site monitor
-
-GitHub Pages issues and renews the custom domain's TLS certificate itself, and a renewal can fail silently, for example if the CNAME is ever proxied through Cloudflare. `site-monitor.yml` runs `site/tools/monitor.mts` once a day. It checks that:
-
-- `/`, `llms.txt`, `index.md`, `robots.txt` and `sitemap.xml` each answer 200 directly, not through a redirect
-- `http://` answers with a redirect to the same host on `https://`
-- the certificate is trusted and expires more than 14 days out
-
-Each check gets three attempts, 10 seconds apart. The report goes to the job summary. A failure fails the run and opens an issue titled "Product site check failed", labeled `type:bug`, or comments on the open one; the next passing run closes it with a comment. The job alone gets `issues: write`.
-
-The script runs straight from the checkout with no install. Its logic is in `site/tools/monitor/lib.mts`, tested by `site/test/monitor.test.ts`. Run it by hand, without touching the issue:
-
-```bash
-node site/tools/monitor.mts                     # the live site
-node site/tools/monitor.mts https://example.com/
-```
+`scripts/site-scans.test.mts` checks these workflows under `npm run test:scripts`.
 
 ## Analytics
 
